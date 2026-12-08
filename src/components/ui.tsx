@@ -3,7 +3,10 @@
 import { X } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { type ReactNode, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+
+const emptySubscribe = () => () => {};
 
 export function Brand({
   compact = false,
@@ -39,7 +42,15 @@ export function Modal({
   onClose: () => void;
   children: ReactNode;
 }) {
-  return (
+  const isClient = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false,
+  );
+
+  if (!isClient) return null;
+
+  return createPortal(
     <div className="modal-backdrop" onMouseDown={onClose}>
       <section
         aria-labelledby="modal-title"
@@ -55,7 +66,8 @@ export function Modal({
         <p className="muted">{description}</p>
         {children}
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
