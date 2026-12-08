@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { normalizeTravelMode, parseModelJson } from "@/lib/aiResponse";
 import {
   coordinateByCity,
   genericDestinations,
@@ -8,14 +9,11 @@ import {
   type RouteDirectionPlan,
   type RouteDirectionStop,
 } from "@/lib/routeDirection";
-import type { TravelMode } from "@/lib/trip-types";
 
 type RouteDirectionMode = "route_direction" | "suggest_destinations";
 type ResponseData = RouteDirectionPlan | { suggestions: DestinationSuggestion[] };
 type RouteResponse = { fallback: boolean; reason?: string; data: ResponseData } &
   (RouteDirectionPlan | { suggestions: DestinationSuggestion[] });
-
-const travelModes = new Set<TravelMode>(["car", "bus", "train", "flight", "bike", "walking"]);
 
 const responseCache = new Map<string, { expiresAt: number; response: RouteResponse }>();
 const cacheDurationMs = 30 * 60 * 1000;
@@ -31,21 +29,18 @@ function normalized(value: string) {
   return value.trim().toLocaleLowerCase("en");
 }
 
-function isTravelMode(value: unknown): value is TravelMode {
-  return typeof value === "string" && travelModes.has(value as TravelMode);
-}
-
 function readDestinationSuggestions(value: unknown): DestinationSuggestion[] | null {
   if (!isRecord(value) || !Array.isArray(value.suggestions)) return null;
   const suggestions: DestinationSuggestion[] = [];
   for (const candidate of value.suggestions) {
+    const bestMode = isRecord(candidate) ? normalizeTravelMode(candidate.bestMode) : null;
     if (
       !isRecord(candidate) ||
       typeof candidate.destination !== "string" ||
       !candidate.destination.trim() ||
       typeof candidate.direction !== "string" ||
       !candidate.direction.trim() ||
-      !isTravelMode(candidate.bestMode) ||
+      !bestMode ||
       typeof candidate.idealDays !== "string" ||
       !candidate.idealDays.trim() ||
       typeof candidate.distanceKm !== "number" ||
@@ -56,31 +51,30 @@ function readDestinationSuggestions(value: unknown): DestinationSuggestion[] | n
       typeof candidate.localFood !== "string" ||
       !candidate.localFood.trim()
     ) {
-      return null;
+      continue;
     }
     suggestions.push({
       destination: candidate.destination.slice(0, 100),
       direction: candidate.direction.slice(0, 24),
-      bestMode: candidate.bestMode,
+      bestMode,
       idealDays: candidate.idealDays.slice(0, 30),
       distanceKm: Math.round(candidate.distanceKm),
       highlight: candidate.highlight.slice(0, 240),
       localFood: candidate.localFood.slice(0, 100),
     });
   }
-  return suggestions.length === 4 &&
-    new Set(suggestions.map((suggestion) => normalized(suggestion.destination))).size === 4
-    ? suggestions
-    : null;
+  const unique = suggestions.filter(
+    (item, idx, arr) => arr.findIndex((other) => normalized(other.destination) === normalized(item.destination)) === idx,
+  );
+  return unique.length >= 4 ? unique.slice(0, 4) : null;
 }
 
 function readRoutePlan(value: unknown, origin: string, destination: string): RouteDirectionPlan | null {
   if (!isRecord(value) || !Array.isArray(value.stops) || value.stops.length < 2 || value.stops.length > 10) return null;
   const stops: RouteDirectionStop[] = [];
-  for (const candidate of value.stops) {
+  for (const [index, candidate] of value.stops.entries()) {
     if (
       !isRecord(candidate) ||
-      (candidate.role !== "origin" && candidate.role !== "intermediate" && candidate.role !== "destination") ||
       typeof candidate.name !== "string" ||
       !candidate.name.trim() ||
       typeof candidate.highlight !== "string" ||
@@ -88,52 +82,35 @@ function readRoutePlan(value: unknown, origin: string, destination: string): Rou
       typeof candidate.localFood !== "string" ||
       !candidate.localFood.trim() ||
       typeof candidate.stayDuration !== "string" ||
-      !candidate.stayDuration.trim() ||
-      typeof candidate.lat !== "number" ||
-      !Number.isFinite(candidate.lat) ||
-      candidate.lat < -90 ||
-      candidate.lat > 90 ||
-      typeof candidate.lng !== "number" ||
-      !Number.isFinite(candidate.lng) ||
-      candidate.lng < -180 ||
-      candidate.lng > 180 ||
-      (candidate.travelModeToNext !== null && !isTravelMode(candidate.travelModeToNext))
+      !candidate.stayDuration.trim()
     ) {
       return null;
     }
+    const isLast = index === value.stops.length - 1;
+    const isFirst = index === 0;
+    const name = isFirst ? origin : isLast ? destination : candidate.name.trim().slice(0, 100);
+    const knownCoordinates = coordinateByCity[normalized(name)];
+    const lat = typeof candidate.lat === "number" && Number.isFinite(candidate.lat) && candidate.lat >= -90 && candidate.lat <= 90
+      ? candidate.lat
+      : knownCoordinates?.[0];
+    const lng = typeof candidate.lng === "number" && Number.isFinite(candidate.lng) && candidate.lng >= -180 && candidate.lng <= 180
+      ? candidate.lng
+      : knownCoordinates?.[1];
+    if (lat === undefined || lng === undefined) return null;
+
+    const parsedMode = normalizeTravelMode(candidate.travelModeToNext);
     stops.push({
-      role: candidate.role,
-      name: candidate.name,
-      highlight: candidate.highlight,
-      localFood: candidate.localFood,
-      stayDuration: candidate.stayDuration,
-      lat: candidate.lat,
-      lng: candidate.lng,
-      travelModeToNext: candidate.travelModeToNext,
+      role: isFirst ? "origin" : isLast ? "destination" : "intermediate",
+      name,
+      highlight: candidate.highlight.slice(0, 240),
+      localFood: candidate.localFood.slice(0, 100),
+      stayDuration: candidate.stayDuration.slice(0, 40),
+      lat,
+      lng,
+      travelModeToNext: isLast ? null : parsedMode ?? "car",
     });
   }
-  if (normalized(stops[0].name) !== normalized(origin) || normalized(stops.at(-1)!.name) !== normalized(destination)) return null;
-  if (!isTravelMode(stops[0].travelModeToNext)) return null;
-  if (stops.slice(1, -1).some((stop) => !isTravelMode(stop.travelModeToNext))) return null;
-
-  return {
-    stops: stops.map((item, index): RouteDirectionStop => {
-      const name = item.name.slice(0, 100);
-      const knownCoordinates = coordinateByCity[normalized(name)];
-      const isFirst = index === 0;
-      const isLast = index === stops.length - 1;
-      return {
-        role: isFirst ? "origin" : isLast ? "destination" : "intermediate",
-        name,
-        highlight: item.highlight.slice(0, 240),
-        localFood: item.localFood.slice(0, 100),
-        stayDuration: item.stayDuration.slice(0, 40),
-        lat: knownCoordinates?.[0] ?? item.lat,
-        lng: knownCoordinates?.[1] ?? item.lng,
-        travelModeToNext: isLast ? null : item.travelModeToNext,
-      };
-    }),
-  };
+  return { stops };
 }
 
 function getCached(key: string) {
@@ -183,8 +160,7 @@ function shouldOpenAiCircuit(error: unknown) {
   return message.includes("429") ||
     message.includes("quota") ||
     message.includes("rate limit") ||
-    message.includes("resource_exhausted") ||
-    message.includes("exceeded the 8-second timeout");
+    message.includes("resource_exhausted");
 }
 
 async function generateData(
@@ -199,7 +175,7 @@ async function generateData(
   const ai = new GoogleGenAI({ apiKey });
   const prompt = modelPrompt(mode, origin, destination, totalDays, existingStops);
   let lastError: unknown;
-  for (const model of ["gemini-3.5-flash-lite", "gemini-3.8-flash"]) {
+  for (const model of ["gemini-3.5-flash-lite"]) {
     try {
       const result = await ai.models.generateContent({
         model,
@@ -210,7 +186,7 @@ async function generateData(
           maxOutputTokens: 1800,
         },
       });
-      const parsed: unknown = JSON.parse(result.text ?? "");
+      const parsed: unknown = parseModelJson(result.text);
       const data = mode === "suggest_destinations"
         ? readDestinationSuggestions(parsed)
         : readRoutePlan(parsed, origin, destination!);
@@ -232,7 +208,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
     return await Promise.race([
       promise,
       new Promise<T>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("AI request exceeded the 8-second timeout.")), timeoutMs);
+        timeout = setTimeout(() => reject(new Error("AI request exceeded the 15-second timeout.")), timeoutMs);
       }),
     ]);
   } finally {
@@ -298,26 +274,24 @@ export async function POST(request: Request) {
     const data = getOfflineData(mode, origin, destination);
     const response = makeRouteResponse(true, data);
     response.reason = process.env.GEMINI_API_KEY ? offlineAtlasReason : "AI key unavailable — using Offline Atlas";
-    setCached(key, response);
     return Response.json(response);
   }
 
   try {
     const data = await withTimeout(
       generateData(mode, origin, destination, totalDays, existingStops),
-      8_000,
+      15_000,
     );
     const response = makeRouteResponse(false, data);
     setCached(key, response);
     return Response.json(response);
   } catch (error) {
-    aiCooldownUntil = Date.now() + (shouldOpenAiCircuit(error) ? 120_000 : 60_000);
+    if (shouldOpenAiCircuit(error)) aiCooldownUntil = Date.now() + 60_000;
     console.warn("AI route direction used its offline guide after a Gemini error.", error);
     try {
       const data = getOfflineData(mode, origin, destination);
       const response = makeRouteResponse(true, data);
       response.reason = offlineAtlasReason;
-      setCached(key, response);
       return Response.json(response);
     } catch (fallbackError) {
       console.error("Could not build the offline route guide.", fallbackError);

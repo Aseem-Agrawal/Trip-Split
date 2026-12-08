@@ -240,7 +240,7 @@ export default function RoutePlanner({
   async function loadStopGuide(input: StopGuideInput, stopId: string) {
     updateGuideCache(stopId, { status: "loading" });
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch("/api/ai-concierge", {
         method: "POST",
@@ -275,7 +275,7 @@ export default function RoutePlanner({
       totalDays: tripDays(tripStartDate, tripEndDate),
     };
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch("/api/ai-concierge", {
         method: "POST",
@@ -319,14 +319,19 @@ export default function RoutePlanner({
       return;
     }
     setOpenGuideStopId(stopId);
-    if (!conciergeCache.guides[stopId]) void loadStopGuide(input, stopId);
+    const cachedGuide = conciergeCache.guides[stopId];
+    if (!cachedGuide || (cachedGuide.status === "ready" && cachedGuide.fallback)) {
+      void loadStopGuide(input, stopId);
+    }
   }
 
   function toggleRouteScout() {
     playMechanicalClick();
     const opening = !scoutOpen;
     setScoutOpen(opening);
-    if (opening && !scoutEntry) void loadRouteSuggestions();
+    if (opening && (!scoutEntry || (scoutEntry.status === "ready" && scoutEntry.fallback))) {
+      void loadRouteSuggestions();
+    }
   }
 
   function openAddStop(orderIndex: number) {

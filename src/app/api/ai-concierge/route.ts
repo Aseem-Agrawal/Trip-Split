@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { normalizeTravelMode, parseModelJson } from "@/lib/aiResponse";
 import {
   getRouteSuggestionsFallback,
   getStopGuideFallback,
@@ -81,10 +82,11 @@ function readSuggestStopsInput(value: unknown): SuggestStopsInput | null {
 
 function readGuideData(value: unknown): StopGuideData | null {
   if (!isRecord(value) || typeof value.summary !== "string" || !isRecord(value.nextLegAdvice)) return null;
+  const recommendedMode = normalizeTravelMode(value.nextLegAdvice.recommendedMode);
   if (
     !Array.isArray(value.placesToVisit) ||
     !Array.isArray(value.localFood) ||
-    !isTravelMode(value.nextLegAdvice.recommendedMode) ||
+    !recommendedMode ||
     typeof value.nextLegAdvice.estimatedDuration !== "string" ||
     typeof value.nextLegAdvice.routeTip !== "string"
   ) {
@@ -114,7 +116,7 @@ function readGuideData(value: unknown): StopGuideData | null {
       whereOrTip: String(food.whereOrTip).slice(0, 220),
     })),
     nextLegAdvice: {
-      recommendedMode: value.nextLegAdvice.recommendedMode,
+      recommendedMode,
       estimatedDuration: value.nextLegAdvice.estimatedDuration.slice(0, 50),
       routeTip: value.nextLegAdvice.routeTip.slice(0, 240),
     },
@@ -123,36 +125,42 @@ function readGuideData(value: unknown): StopGuideData | null {
 
 function readSuggestionData(value: unknown): { suggestions: StopSuggestion[] } | null {
   if (!isRecord(value) || !Array.isArray(value.suggestions)) return null;
-  const suggestions = value.suggestions.slice(0, 3).filter((item): item is Record<string, unknown> =>
-    isRecord(item) &&
-    typeof item.name === "string" &&
-    typeof item.insertAfter === "string" &&
-    isTravelMode(item.recommendedMode) &&
-    typeof item.stayDuration === "string" &&
-    typeof item.reason === "string" &&
-    typeof item.signatureFood === "string" &&
-    typeof item.lat === "number" &&
-    Number.isFinite(item.lat) &&
-    item.lat >= -90 &&
-    item.lat <= 90 &&
-    typeof item.lng === "number" &&
-    Number.isFinite(item.lng) &&
-    item.lng >= -180 &&
-    item.lng <= 180,
-  );
+  const suggestions = value.suggestions.slice(0, 3)
+    .map((item) => {
+      if (!isRecord(item)) return null;
+      const recommendedMode = normalizeTravelMode(item.recommendedMode);
+      if (
+        typeof item.name !== "string" ||
+        typeof item.insertAfter !== "string" ||
+        !recommendedMode ||
+        typeof item.stayDuration !== "string" ||
+        typeof item.reason !== "string" ||
+        typeof item.signatureFood !== "string" ||
+        typeof item.lat !== "number" ||
+        !Number.isFinite(item.lat) ||
+        item.lat < -90 ||
+        item.lat > 90 ||
+        typeof item.lng !== "number" ||
+        !Number.isFinite(item.lng) ||
+        item.lng < -180 ||
+        item.lng > 180
+      ) {
+        return null;
+      }
+      return {
+        name: String(item.name).slice(0, 100),
+        insertAfter: String(item.insertAfter).slice(0, 100),
+        recommendedMode,
+        stayDuration: String(item.stayDuration).slice(0, 50),
+        reason: String(item.reason).slice(0, 240),
+        signatureFood: String(item.signatureFood).slice(0, 100),
+        lat: item.lat,
+        lng: item.lng,
+      };
+    })
+    .filter((item): item is StopSuggestion => item !== null);
   if (suggestions.length < 2) return null;
-  return {
-    suggestions: suggestions.map((item) => ({
-      name: String(item.name).slice(0, 100),
-      insertAfter: String(item.insertAfter).slice(0, 100),
-      recommendedMode: item.recommendedMode as TravelMode,
-      stayDuration: String(item.stayDuration).slice(0, 50),
-      reason: String(item.reason).slice(0, 240),
-      signatureFood: String(item.signatureFood).slice(0, 100),
-      lat: item.lat as number,
-      lng: item.lng as number,
-    })),
-  };
+  return { suggestions };
 }
 
 function getCached(key: string) {
@@ -202,10 +210,10 @@ function shouldOpenAiCircuit(error: unknown) {
   const details = isRecord(error) ? error : {};
   const status = details.status ?? details.statusCode;
   const message = error instanceof Error ? error.message : String(error);
-  return status === 403 ||
+  return status === 401 ||
+    status === 403 ||
     status === 429 ||
-    /RESOURCE_EXHAUSTED|QUOTA|NETWORK|ECONN|FETCH|TIMEOUT|ABORT/i.test(message) ||
-    error instanceof TypeError;
+    /RESOURCE_EXHAUSTED|QUOTA|RATE.?LIMIT/i.test(message);
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -214,7 +222,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
     return await Promise.race([
       promise,
       new Promise<T>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("AI request exceeded the 8-second timeout.")), timeoutMs);
+        timeout = setTimeout(() => reject(new Error("AI request exceeded the 15-second timeout.")), timeoutMs);
       }),
     ]);
   } finally {
@@ -237,7 +245,7 @@ async function generateData(
   const prompt = modelPrompt(mode, input);
   const systemInstruction = "You are a practical travel concierge. Return only valid JSON matching the requested shape. Keep suggestions concise and geographically plausible.";
   let lastError: unknown;
-  for (const model of ["gemini-3.5-flash-lite", "gemini-3.8-flash"]) {
+  for (const model of ["gemini-3.5-flash-lite"]) {
     try {
       const result = await ai.models.generateContent({
         model,
@@ -248,7 +256,7 @@ async function generateData(
           maxOutputTokens: 1400,
         },
       });
-      const parsed: unknown = JSON.parse(result.text ?? "");
+      const parsed: unknown = parseModelJson(result.text);
       const data = mode === "stop_guide" ? readGuideData(parsed) : readSuggestionData(parsed);
       if (!data) throw new Error(`Gemini returned invalid ${mode} JSON using ${model}.`);
       return data;
@@ -288,28 +296,25 @@ export async function POST(request: Request) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     offline.reason = "AI key unavailable — using Offline Atlas";
-    cacheResponse(key, offline);
     return Response.json(offline);
   }
   if (Date.now() < aiCooldownUntil) {
     offline.reason = offlineAtlasReason;
-    cacheResponse(key, offline);
     return Response.json(offline);
   }
 
   try {
     const data = await withTimeout(
       generateData(new GoogleGenAI({ apiKey }), mode, input),
-      8_000,
+      15_000,
     );
     const response: ConciergeResponse = { fallback: false, data };
     cacheResponse(key, response);
     return Response.json(response);
   } catch (error) {
-    aiCooldownUntil = Date.now() + 60_000;
+    if (shouldOpenAiCircuit(error)) aiCooldownUntil = Date.now() + 60_000;
     console.warn("AI Expedition Concierge used its offline guide after a Gemini error.", error);
     offline.reason = offlineAtlasReason;
-    cacheResponse(key, offline);
     return Response.json(offline);
   }
 }

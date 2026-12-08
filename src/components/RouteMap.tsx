@@ -401,7 +401,15 @@ export default function RouteMap({
       attribution: "&copy; OpenStreetMap contributors",
       maxZoom: 19,
     });
-    tileLayer.on("tileerror", () => setTileOffline(true));
+    let consecutiveTileErrors = 0;
+    tileLayer.on("tileload", () => {
+      consecutiveTileErrors = 0;
+      setTileOffline(false);
+    });
+    tileLayer.on("tileerror", () => {
+      consecutiveTileErrors += 1;
+      if (consecutiveTileErrors >= 3) setTileOffline(true);
+    });
     tileLayer.addTo(map);
     updateCenterCoordinates();
     mapRef.current = map;
@@ -463,7 +471,6 @@ export default function RouteMap({
           } catch {
             if (controller.signal.aborted) return;
             nominatimCooldownUntil = Date.now() + 60_000;
-            geocodeCache.set(key, null);
             coordinates = null;
           } finally {
             window.clearTimeout(timeoutId);

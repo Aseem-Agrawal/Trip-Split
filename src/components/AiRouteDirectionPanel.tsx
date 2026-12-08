@@ -111,7 +111,7 @@ export default function AiRouteDirectionPanel({
     setSuggestions([]);
     clearPlan();
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch("/api/ai-route-direction", {
         method: "POST",
@@ -150,7 +150,7 @@ export default function AiRouteDirectionPanel({
     setSuggestions([]);
     clearPlan();
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch("/api/ai-route-direction", {
         method: "POST",
